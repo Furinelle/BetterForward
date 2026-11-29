@@ -19,7 +19,13 @@ from telebot.apihelper import (
 from telebot.types import Message
 
 from src.config import logger, _
-from src.utils.captcha import VERIFICATION_DAYS_SETTING, parse_captcha_config, pick_captcha_type, verification_days
+from src.utils.captcha import (
+    captcha_serialized,
+    VERIFICATION_DAYS_SETTING,
+    parse_captcha_config,
+    pick_captcha_type,
+    verification_days,
+)
 from src.utils.helpers import (
     blocked_user_notice,
     build_user_info_pin_text,
@@ -128,6 +134,7 @@ class CommandHandler:
             return None
         return topic_id, [row[0] for row in rows], self.group_id
 
+    @captcha_serialized
     def help_command(self, message: Message, menu_callback):
         """Handle /help and /start commands."""
         if self.check_valid_chat(message):
@@ -139,6 +146,12 @@ class CommandHandler:
                 with sqlite3.connect(self.db_path) as db:
                     if is_user_blocked(db, message.from_user.id):
                         self.bot.send_message(message.chat.id, blocked_user_notice(self.cache))
+                        return
+                payload = parse_start_payload(message.text)
+                if payload and payload.startswith("tg_"):
+                    token = payload[3:]
+                    if self.captcha_manager.is_tguard_return(message.from_user.id, token):
+                        self.confirm_tguard(message.from_user.id, token)
                         return
                 self._save_start_tag(message)
                 if self._start_captcha(message.from_user.id):
@@ -165,6 +178,24 @@ class CommandHandler:
             logger.error(_("Invalid captcha setting") + f": {e}")
         return True
 
+    def confirm_tguard(self, user_id, token=None, message_id=None):
+        with self.captcha_manager.user_lock(user_id):
+            with sqlite3.connect(self.db_path) as db:
+                if is_user_blocked(db, user_id):
+                    self.bot.send_message(user_id, blocked_user_notice(self.cache))
+                    return
+                pending = self.captcha_manager.get_pending(user_id)
+                expected = self.cache.get(f"tguard_token_{user_id}")
+                if not expected and self.captcha_manager.is_user_verified(user_id, db):
+                    return  # A concurrent confirmation already completed this challenge.
+                if not expected or (token is not None and token != expected) or (
+                    message_id is not None and (not pending or pending.get("message_id") != message_id)
+                ):
+                    self.bot.send_message(user_id, _("This verification has expired. Send a message to request a new challenge."))
+                    return
+                if not self.captcha_manager.check_tguard_verification_status(user_id, db):
+                    self.bot.send_message(user_id, _("Verification is pending or expired. Complete it and try again shortly."))
+
     def ban_user(self, message: Message):
         """Ban a user from sending messages."""
         if message.chat.id != self.group_id or not self._is_group_admin(message.from_user.id):
@@ -178,23 +209,17 @@ class CommandHandler:
             # Get user_id from thread
             db_cursor.execute("SELECT user_id FROM topics WHERE thread_id = ? LIMIT 1",
                               (message.message_thread_id,))
-            if (user_id := db_cursor.fetchone()) is not None:
-                user_id = user_id[0]
-                # Add to blocked_users table with user info
-                username = message.from_user.username if hasattr(message, 'from_user') else None
-                # Get user info from the message that triggered ban (we need to get it from the thread)
-                # Since we don't have direct access, we'll get it from the first message in thread
-                db_cursor.execute(
-                    "INSERT OR REPLACE INTO blocked_users (user_id, username, first_name, last_name) VALUES (?, ?, ?, ?)",
-                    (user_id, None, None, None)  # Will be updated when user sends next message
-                )
-                # Remove user from verified list (DB + cache)
-                self.captcha_manager.remove_user_verification(user_id, db)
-                db.commit()
-            else:
+            row = db_cursor.fetchone()
+            if row is None:
                 self.bot.send_message(self.group_id, _("User not found"),
                                       message_thread_id=message.message_thread_id)
                 return
+            user_id = row[0]
+            # Private message processing acquires this lock before any SQLite write.
+            with self.captcha_manager.user_lock(user_id):
+                db_cursor.execute("INSERT OR REPLACE INTO blocked_users (user_id) VALUES (?)", (user_id,))
+                self.captcha_manager.remove_user_verification(user_id, db)
+                db.commit()
 
         # Send message with delete thread button
         markup = types.InlineKeyboardMarkup()
@@ -869,8 +894,11 @@ class CommandHandler:
                  "Use all to reset all permission overrides.") + "\n" + \
             _("Valid permission keys: {}").format(", ".join(list_permission_command_keys()))
 
+    @captcha_serialized
     def handle_edit(self, message: Message):
         """Sync an edited text, caption or replaced media to all forwarded copies."""
+        if message.chat.type == "private":
+            self.captcha_manager.update_buffered_message(message)
         if self.check_valid_chat(message):
             return
 

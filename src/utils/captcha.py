@@ -1,9 +1,15 @@
 """Captcha functionality for BetterForward."""
 
+import hashlib
 import json
 import random
 import threading
 import time
+import re
+import os
+from collections import OrderedDict
+from datetime import datetime, timezone
+from functools import wraps
 
 import httpx
 from diskcache import Cache
@@ -20,8 +26,6 @@ PENDING_KEY_PREFIX = "captcha_pending_"
 VERIFICATION_DAYS_SETTING = "captcha_verification_days"
 TGUARD_POLL_INTERVAL = 2
 TGUARD_TTL = 300
-# Serializes the status check between the background watcher and incoming messages.
-_tguard_lock = threading.Lock()
 EMOJI_POOL = (
     "🍎", "🍌", "🍇", "🍉", "🍊", "🍋", "🍓", "🍑",
     "🥝", "🍍", "🥥", "🍒", "🥕", "🌽", "🥑", "🍆",
@@ -220,6 +224,26 @@ def method_unready_reason(method):
     return _("Invalid captcha setting")
 
 
+def captcha_serialized(method):
+    """Serialize verification and message delivery for the same user."""
+    @wraps(method)
+    def wrapped(self, event, *args, **kwargs):
+        message = getattr(event, "message", None) or event
+        if getattr(getattr(message, "chat", None), "type", None) != "private":
+            return method(self, event, *args, **kwargs)
+        with self.captcha_manager.user_lock(event.from_user.id):
+            return method(self, event, *args, **kwargs)
+    return wrapped
+
+
+def user_serialized(method):
+    @wraps(method)
+    def wrapped(self, user_id, *args, **kwargs):
+        with self.user_lock(user_id):
+            return method(self, user_id, *args, **kwargs)
+    return wrapped
+
+
 class CaptchaManager:
     """Manages captcha generation and verification."""
 
@@ -228,6 +252,70 @@ class CaptchaManager:
         self.cache = cache
         self.group_id = group_id
         self.db_path = db_path
+        self._locks = [threading.RLock() for _ in range(256)]
+        self._buffer_lock = threading.RLock()
+        self._buffer = OrderedDict()
+        self.on_verified = None
+
+    def user_lock(self, user_id):
+        return self._locks[user_id % len(self._locks)]
+
+    def replay_enabled(self):
+        value = self.cache.get("setting_captcha_replay", os.getenv("CAPTCHA_REPLAY", "enable"))
+        return str(value).lower() not in ("disable", "false", "0")
+
+    def remember_message(self, message):
+        """Bounded, volatile snapshots: reuse all normal checks on replay."""
+        if not self.replay_enabled():
+            return
+        if (message.text or "").startswith("/"):
+            return
+        user_id = message.from_user.id
+        pending = self.get_pending(user_id)
+        if not pending:
+            return
+        expires = pending.get("expires_at", time.time() + PENDING_TTL)
+        with self._buffer_lock:
+            for key, (deadline, _) in list(self._buffer.items()):
+                if deadline <= time.time():
+                    self._buffer.pop(key, None)
+            if user_id not in self._buffer:
+                if len(self._buffer) >= 1000:
+                    self._buffer.popitem(last=False)
+                self._buffer[user_id] = (expires, [])
+            deadline, messages = self._buffer[user_id]
+            if any(m.message_id == message.message_id for m in messages):
+                return
+            group = getattr(message, "media_group_id", None)
+            groups = {getattr(m, "media_group_id", None) or (m.message_id,) for m in messages}
+            if len(messages) >= 20 or (len(groups) >= 5 and (group or (message.message_id,)) not in groups):
+                return "full"
+            messages.append(message)
+            return "first" if len(messages) == 1 else "saved"
+
+    def update_buffered_message(self, message):
+        with self._buffer_lock:
+            deadline, messages = self._buffer.get(message.from_user.id, (0, []))
+            if deadline <= time.time():
+                return
+            for index, old in enumerate(messages):
+                if old.message_id == message.message_id and old.chat.id == message.chat.id:
+                    messages[index] = message
+                    return
+
+    def take_messages(self, user_id):
+        with self._buffer_lock:
+            deadline, messages = self._buffer.pop(user_id, (0, []))
+        if deadline <= time.time() or not self.replay_enabled():
+            return []
+        return sorted(messages, key=lambda m: m.message_id)
+
+    def allow_request(self, key, seconds):
+        now = time.time()
+        if self.cache.get(key, 0) > now:
+            return False
+        self.cache.set(key, now + seconds, seconds)
+        return True
 
     def get_config(self):
         return parse_captcha_config(self.cache.get("setting_captcha"))
@@ -237,12 +325,20 @@ class CaptchaManager:
 
     def get_pending(self, user_id: int):
         pending = self.cache.get(self.pending_key(user_id))
-        return pending if isinstance(pending, dict) and pending.get("type") else None
+        if not isinstance(pending, dict) or not pending.get("type"):
+            return None
+        # Older versions could persist a keyboard before Telegram delivered it.
+        missing_keyboard = pending["type"] in ("button", "emoji") and pending.get("message_id") is None
+        if missing_keyboard or pending.get("expires_at", float("inf")) <= time.time():
+            self.clear_pending(user_id)
+            return None
+        return pending
 
     def set_pending(self, user_id: int, captcha_type: str, answer=None, ttl: int = PENDING_TTL,
                     message_id=None):
         self.cache.set(self.pending_key(user_id), {
             "type": captcha_type, "answer": answer, "message_id": message_id,
+            "expires_at": time.time() + ttl,
         }, ttl)
 
     def is_current_callback(self, user_id: int, captcha_type: str, message_id: int) -> bool:
@@ -251,10 +347,14 @@ class CaptchaManager:
         return bool(pending and pending.get("type") == captcha_type
                     and message_id is not None and pending.get("message_id") == message_id)
 
-    def clear_pending(self, user_id: int):
+    def clear_pending(self, user_id: int, *, keep_messages=False):
         self.cache.delete(self.pending_key(user_id))
         self.cache.delete(f"tguard_token_{user_id}")
+        if not keep_messages:
+            with self._buffer_lock:
+                self._buffer.pop(user_id, None)
 
+    @user_serialized
     def generate_captcha(self, user_id: int, captcha_type: str = "math", config=None):
         """Generate a captcha for the user."""
         config = parse_captcha_config(config) if config is not None else self.get_config()
@@ -278,19 +378,18 @@ class CaptchaManager:
         num1 = random.randint(1, 10)
         num2 = random.randint(1, 10)
         answer = num1 + num2
-        self.set_pending(user_id, "math", answer)
         question = f"{num1} + {num2} = ?"
         self.bot.send_message(
             user_id,
             _("Captcha is enabled. Please solve the following question and send the result directly\n") + question,
         )
+        self.set_pending(user_id, "math", answer)
         return question
 
     def _generate_button_captcha(self, user_id: int):
-        self.set_pending(user_id, "button", None)
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton(
-            "Click to verify",
+            _("Click to verify"),
             callback_data=json.dumps({"action": "verify_button", "user_id": user_id})
         ))
         message = self.bot.send_message(user_id, _("Please click the button to verify."),
@@ -303,7 +402,6 @@ class CaptchaManager:
         decoys = random.sample([item for item in EMOJI_POOL if item != target], 5)
         options = decoys + [target]
         random.shuffle(options)
-        self.set_pending(user_id, "emoji", options.index(target))
         markup = types.InlineKeyboardMarkup()
         row = []
         for index, emoji in enumerate(options):
@@ -330,11 +428,11 @@ class CaptchaManager:
         if not questions:
             raise ValueError(_("Custom Q&A requires at least one question. Please add a question first."))
         item = random.choice(questions)
-        self.set_pending(user_id, "qa", item.get("answers") or [])
         self.bot.send_message(
             user_id,
             _("Please solve this question and send the answer:\n{}").format(item["question"]),
         )
+        self.set_pending(user_id, "qa", item.get("answers") or [])
         return item["question"]
 
     def _generate_sticker_captcha(self, user_id: int, config):
@@ -345,16 +443,20 @@ class CaptchaManager:
             unique_id = sticker.get("file_unique_id")
             if not file_id or not unique_id:
                 raise ValueError(_("Sticker captcha requires a target sticker. Please set it first."))
-            self.set_pending(user_id, "sticker", unique_id)
             self.bot.send_sticker(user_id, file_id)
             self.bot.send_message(user_id, _("Please send this sticker back to verify."))
+            self.set_pending(user_id, "sticker", unique_id)
             return None
-        self.set_pending(user_id, "sticker", "any")
         self.bot.send_message(user_id, _("Please send any sticker to verify."))
+        self.set_pending(user_id, "sticker", "any")
         return None
 
     def _generate_tguard_captcha(self, user_id: int):
         """Generate TGuard verification request."""
+        if self.get_pending(user_id) and self.cache.get(f"tguard_token_{user_id}"):
+            return None
+        if not self.allow_request(f"tguard_create_limit_{user_id}", 60):
+            raise ValueError(_("Please wait a minute before requesting another verification."))
         api_url = self.cache.get("setting_tguard_api_url")
         api_key = self.cache.get("setting_tguard_api_key")
 
@@ -372,11 +474,18 @@ class CaptchaManager:
                     pass
             raise ValueError(_("TGuard API not configured"))
 
+        payload = {"user_id": user_id}
+        try:
+            username = self.bot.get_me().username
+            if isinstance(username, str) and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+                payload["bot_username"] = username
+        except Exception:
+            pass  # Verification still works without the optional return link.
         try:
             with httpx.Client(timeout=10.0) as client:
                 response = client.post(
                     f"{api_url.rstrip('/')}/api/verification/create",
-                    json={"user_id": user_id},
+                    json=payload,
                     headers={"X-API-Key": api_key}
                 )
                 response.raise_for_status()
@@ -399,8 +508,17 @@ class CaptchaManager:
                             pass
                     raise ValueError(error_msg)
 
-                self.set_pending(user_id, "tguard", None, ttl=TGUARD_TTL)
-                self.cache.set(f"tguard_token_{user_id}", token, TGUARD_TTL)
+                # Never longer than TGUARD_TTL; shorter when TGuard expires the link sooner.
+                ttl = TGUARD_TTL
+                if data.get("expires_at"):
+                    expiry = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00"))
+                    if expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=timezone.utc)
+                    ttl = min(TGUARD_TTL, int(expiry.timestamp() - time.time()))
+                    if ttl <= 0:
+                        raise ValueError("Expired TGuard verification")
+                self.set_pending(user_id, "tguard", None, ttl=ttl)
+                self.cache.set(f"tguard_token_{user_id}", token, ttl)
 
                 markup = types.InlineKeyboardMarkup()
                 markup.add(types.InlineKeyboardButton(
@@ -408,14 +526,18 @@ class CaptchaManager:
                     web_app=types.WebAppInfo(url=verification_url)
                 ))
 
-                prompt = self.bot.send_message(
+                markup.add(types.InlineKeyboardButton(
+                    _("Check verification"), callback_data=json.dumps({"action": "check_tguard"})))
+                sent = self.bot.send_message(
                     user_id,
-                    _("Please complete the verification by clicking the button below.\n"
-                      "After completing verification, send a message to check your verification status.")
-                    + "\n" + _("The verification link expires in {} minutes.").format(TGUARD_TTL // 60),
+                    _("Complete verification, then return here and tap Check verification if needed.")
+                    + "\n" + _("The verification link expires in {} minutes.").format(max(1, ttl // 60)),
                     reply_markup=markup
                 )
-                threading.Thread(target=self._watch_tguard, args=(user_id, token, prompt.message_id),
+                self.set_pending(user_id, "tguard", ttl=ttl, message_id=sent.message_id)
+                # Recognize recently expired or already consumed return links without retaining their tokens.
+                self.cache.set(self._tguard_return_key(user_id, token), True, 86400)
+                threading.Thread(target=self._watch_tguard, args=(user_id, token, sent.message_id, ttl),
                                  daemon=True).start()
                 return None
         except httpx.HTTPStatusError as e:
@@ -432,6 +554,7 @@ class CaptchaManager:
                     pass
             raise ValueError(_("Failed to create verification request"))
         except Exception as e:
+            self.clear_pending(user_id)
             error_msg = _("TGuard verification error: {}").format(e)
             logger.error(error_msg)
             if self.group_id:
@@ -445,22 +568,24 @@ class CaptchaManager:
                     pass
             raise ValueError(_("Failed to create verification request"))
 
-    def _watch_tguard(self, user_id: int, token: str, message_id=None):
+    def _watch_tguard(self, user_id: int, token: str, message_id=None, ttl: int = TGUARD_TTL):
         """Poll until the challenge is solved so the success message arrives right away;
-        tell the user when it times out. The prompt's button is removed either way."""
-        deadline = time.monotonic() + TGUARD_TTL - TGUARD_POLL_INTERVAL
+        tell the user when it times out. The prompt's buttons are removed either way."""
+        deadline = time.monotonic() + ttl - TGUARD_POLL_INTERVAL
         try:
             while time.monotonic() < deadline:
                 time.sleep(TGUARD_POLL_INTERVAL)
-                # A newer challenge, a manual /verify or an incoming message settled this token.
+                # A newer challenge, a manual /verify, the check button or a message settled this token.
                 if self.cache.get(f"tguard_token_{user_id}") != token:
                     return
                 if self.check_tguard_verification_status(user_id):
                     return
-            if self.cache.get(f"tguard_token_{user_id}") == token:
-                self.clear_pending(user_id)
-                self.bot.send_message(user_id, _("Verification timed out. Send /start to get a new one."))
-                logger.info(_("TGuard verification timed out for user {}").format(user_id))
+            # Held so a verification finishing at the deadline is not reported as timed out.
+            with self.user_lock(user_id):
+                if self.cache.get(f"tguard_token_{user_id}") == token:
+                    self.clear_pending(user_id)
+                    self.bot.send_message(user_id, _("Verification timed out. Send /start to get a new one."))
+                    logger.info(_("TGuard verification timed out for user {}").format(user_id))
         except Exception as e:
             logger.error(_("Error checking TGuard verification status: {}").format(e))
         finally:
@@ -470,16 +595,23 @@ class CaptchaManager:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _tguard_return_key(user_id: int, token: str) -> str:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        return f"tguard_return_{user_id}_{digest}"
+
+    def is_tguard_return(self, user_id: int, token: str) -> bool:
+        return (token == self.cache.get(f"tguard_token_{user_id}")
+                or bool(self.cache.get(self._tguard_return_key(user_id, token))))
+
+    @user_serialized
     def check_tguard_verification_status(self, user_id: int, db=None) -> bool:
         """
         Check TGuard verification status immediately.
-        Called by the background watcher and when the user sends a message.
+        Called by the background watcher, the check button and when the user sends a message.
         Returns True if verification is completed, False otherwise.
         """
-        with _tguard_lock:
-            return self._check_tguard_verification_status(user_id, db)
-
-    def _check_tguard_verification_status(self, user_id: int, db=None) -> bool:
+        self.get_pending(user_id)  # Enforce the deadline even for non-expiring test caches.
         token = self.cache.get(f"tguard_token_{user_id}")
         if not token:
             return False
@@ -488,6 +620,8 @@ class CaptchaManager:
         if not api_url:
             return False
 
+        if not self.allow_request(f"tguard_check_limit_{user_id}", 3):
+            return False
         try:
             with httpx.Client(timeout=5.0) as client:
                 response = client.get(
@@ -496,17 +630,15 @@ class CaptchaManager:
 
                 if response.status_code == 200:
                     data = response.json()
-                    if data.get("completed"):
+                    if data.get("expired"):
+                        self.clear_pending(user_id)
+                        return False
+                    if data.get("completed") is True:
                         if db is not None:
                             self.set_user_verified(user_id, db)
                         else:
                             with get_db_connection(self.db_path) as fallback_db:
                                 self.set_user_verified(user_id, fallback_db)
-                        try:
-                            self.bot.send_message(user_id, _("✅ Verification successful! You can now send messages."))
-                        except Exception:
-                            pass
-                        self.clear_pending(user_id)
                         logger.info(_("User {} completed TGuard verification").format(user_id))
                         return True
                 elif response.status_code == 404:
@@ -564,6 +696,7 @@ class CaptchaManager:
         days = verification_days(self.cache.get(f"setting_{VERIFICATION_DAYS_SETTING}"))
         return days == 0 or time.time() - verified["verified_at"] < days * 86400
 
+    @user_serialized
     def set_user_verified(self, user_id: int, db):
         """Mark a user as verified."""
         verified_at = time.time()
@@ -575,8 +708,22 @@ class CaptchaManager:
         )
         db.commit()
         self.cache.set(f"verified_{user_id}", {"verified_at": verified_at}, 1800)
-        self.clear_pending(user_id)
+        pending = self.get_pending(user_id)
+        self.clear_pending(user_id, keep_messages=bool(pending and self.on_verified))
+        if pending and pending.get("message_id"):
+            try:
+                self.bot.delete_message(user_id, pending["message_id"])
+            except Exception:
+                pass
+        if pending:
+            try:
+                self.bot.send_message(user_id, _("✅ Verification successful! You can now send messages."))
+            except Exception:
+                logger.warning("Unable to send verification confirmation to %s", user_id)
+        if pending and self.on_verified:
+            self.on_verified(user_id)
 
+    @user_serialized
     def remove_user_verification(self, user_id: int, db):
         """Remove user verification status."""
         cursor = db.cursor()
