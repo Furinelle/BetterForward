@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily upstream sync for BetterForward fork
+
+[Timer]
+OnCalendar=*-*-* 20:00:00 UTC
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
