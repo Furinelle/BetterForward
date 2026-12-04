@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Merge SideCloudGroup/BetterForward into Furinelle/BetterForward, run tests, push,
-# then rebuild and swap the container when it is not running HEAD. Notifies via Telegram.
+# then rebuild and swap the containers when they are not running HEAD. Notifies via Telegram.
 set -euo pipefail
 
 BRANCH="${BRANCH:-main}"
 DIR=/opt/betterforward
 REPO=$DIR/sync/repo
 ENV_FILE=$DIR/.env
-CONTAINER=betterforward-furinelle
+# One container and one data directory per bot. All bots share the image line in compose.yaml and are
+# checked, backed up and rolled back together. The defaults cover a single bot; for more, set e.g.
+# Environment="CONTAINERS=bot-a bot-b" "DATA_DIRS=data data-b" in the service unit.
+CONTAINERS="${CONTAINERS:-betterforward-furinelle}"
+DATA_DIRS="${DATA_DIRS:-data}"
 # Telegram chat that receives sync and deploy notices, e.g. Environment=NOTIFY_CHAT=... in the service unit.
 NOTIFY_CHAT="${NOTIFY_CHAT:?set NOTIFY_CHAT to the Telegram chat ID for notices}"
 
@@ -18,23 +22,39 @@ notify() {
         --data-urlencode "chat_id=${NOTIFY_CHAT}" --data-urlencode "text=$1" || echo "notify failed" >&2
 }
 
+# Report a failure and exit; the EXIT trap reports every other non-zero exit (set -e).
+die() {
+    notify "$1"
+    reported=1
+    exit 1
+}
+reported=
+trap 'rc=$?; [ "$rc" -eq 0 ] || [ -n "$reported" ] || notify "⚠️ BetterForward 同步脚本异常退出（退出码 $rc），详情见 journalctl -u betterforward-sync"' EXIT
+
 fail() {
     echo "$1" >&2
     git -C "$REPO" merge --abort 2>/dev/null || true
     git -C "$REPO" reset -q --hard "origin/$BRANCH"
-    notify "⚠️ BetterForward 上游同步失败（$BRANCH）：$1"
-    exit 1
+    die "⚠️ BetterForward 上游同步失败（$BRANCH）：$1"
+}
+
+# Every bot container passes container_healthy; one that was never created fails it.
+healthy() {
+    local since=$1 c
+    for c in $CONTAINERS; do
+        container_healthy "$since" "$c" || return 1
+    done
 }
 
 # Started, still running without restarts, and the bot logged that its workers are up.
-healthy() {
-    local since=$1
+container_healthy() {
+    local since=$1 c=$2
     for _ in $(seq 1 30); do
         sleep 3
-        [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$CONTAINER" 2>/dev/null)" = "true 0" ] || return 1
-        if docker logs --since "$since" "$CONTAINER" 2>&1 | grep -qE '消息队列已初始化|Message queue initialized'; then
+        [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$c" 2>/dev/null)" = "true 0" ] || return 1
+        if docker logs --since "$since" "$c" 2>&1 | grep -qE '消息队列已初始化|Message queue initialized'; then
             sleep 10
-            [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$CONTAINER")" = "true 0" ]
+            [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$c")" = "true 0" ]
             return
         fi
     done
@@ -48,38 +68,61 @@ deploy() {
     version="$(git -C "$REPO" describe --tags --abbrev=0 upstream/main)-furinelle-$sha"
 
     docker build -q --build-arg VERSION="$version" -t "$new_image" "$REPO" >/dev/null \
-        || { notify "⚠️ BetterForward 镜像构建失败（$sha），仍运行 $old_image"; exit 1; }
+        || die "⚠️ BetterForward 镜像构建失败（$sha），仍运行 $old_image"
 
     cd "$DIR"
     docker compose stop -t 20 >/dev/null 2>&1
-    rm -rf data.pre-deploy && cp -a data data.pre-deploy
+    for d in $DATA_DIRS; do
+        [ -d "$d" ] || continue
+        rm -rf "$d.pre-deploy" && cp -a "$d" "$d.pre-deploy" && continue
+        # compose.yaml is still untouched, so this brings the old image back up.
+        rm -rf ./*.pre-deploy
+        docker compose up -d >/dev/null 2>&1 || true
+        die "⚠️ BetterForward 部署前备份 $d 失败（磁盘满？），已按 $old_image 重新启动，没有部署 $sha"
+    done
     sed -i "s#^\( *image: *\).*#\1$new_image#" compose.yaml
     since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    docker compose up -d >/dev/null 2>&1
+    # A container that fails to start is caught by healthy() and rolled back below.
+    docker compose up -d >/dev/null 2>&1 || true
 
     if healthy "$since"; then
-        rm -rf data.pre-deploy
+        for d in $DATA_DIRS; do rm -rf "$d.pre-deploy"; done
         [ "$old_image" != "$new_image" ] && docker rmi "$old_image" >/dev/null 2>&1 || true
         notify "🚀 BetterForward 已部署 $version"
         return
     fi
 
-    local tail_log
-    tail_log=$(docker logs --tail 5 "$CONTAINER" 2>&1 | tail -c 600)
+    local tail_log c restored
+    # A container that was never created has no logs; that must not abort the rollback under pipefail.
+    tail_log=$(for c in $CONTAINERS; do echo "[$c]"; docker logs --tail 5 "$c" 2>&1 | tail -c 600 || true; done)
     docker compose down -t 5 >/dev/null 2>&1
-    rm -rf data && mv data.pre-deploy data
+    # Without a new schema migration the old image runs fine on the newer data, so keep what the
+    # healthy bot handled in the meantime; otherwise go back to the snapshots.
+    if git -C "$REPO" diff --quiet "${old_image##*:}" "$sha" -- db_migrate; then
+        rm -rf ./*.pre-deploy
+        restored="数据未回退"
+    else
+        for d in $DATA_DIRS; do
+            [ -d "$d.pre-deploy" ] || continue
+            rm -rf "$d" && mv "$d.pre-deploy" "$d"
+        done
+        restored="已恢复部署前的数据"
+    fi
     sed -i "s#^\( *image: *\).*#\1$old_image#" compose.yaml
     since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    docker compose up -d >/dev/null 2>&1
+    docker compose up -d >/dev/null 2>&1 || true
     if healthy "$since"; then
-        notify "⚠️ BetterForward $sha 启动失败，已回退到 $old_image 并恢复数据。
+        die "⚠️ BetterForward $sha 启动失败，已回退到 $old_image，$restored。
 最后日志：
 $tail_log"
-    else
-        notify "🆘 BetterForward $sha 启动失败，回退到 $old_image 后仍未正常启动，需要人工处理。"
     fi
-    exit 1
+    die "🆘 BetterForward $sha 启动失败，回退到 $old_image 后仍未正常启动，需要人工处理（$restored）。"
 }
+
+# A deploy killed half-way (e.g. by TimeoutStartSec) leaves its snapshots behind; stop until someone looks.
+if compgen -G "$DIR/*.pre-deploy" >/dev/null; then
+    die "🆘 BetterForward 上次部署没有完成（留下了 *.pre-deploy），需要人工处理"
+fi
 
 # Spam rules live in the data volume and are hot-reloaded; a failure here must not block the code sync.
 # The rule updater is kept on the server only; without it this step is skipped.
